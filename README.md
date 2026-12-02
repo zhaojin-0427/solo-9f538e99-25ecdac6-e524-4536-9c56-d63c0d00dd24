@@ -17,11 +17,12 @@
 | 验收按所见单据版号提交，单据已改就退回 | `POST /work-orders/{id}/accept`  body 带 `version`；与当前版号不符返回 **409**，detail 写明「提交版号 X，当前版号 Y」；版号一致才通过 |
 | 验收通过后换用新线落地区 | 验收事务内把 `route_zones` 整体替换为本单当前 `new_zones`，工单置 `ACCEPTED` 并记 `accepted_at` |
 | 同时只解除本单的封闭 | 封闭由 OPEN 工单派生：本单验收后不再参与计算，它的封闭全部消失；**其他在办单对同一区域的封闭保留**（演示中工单1 验收后，共用区 5 仍被工单2 封闭，线路 D 仍不可开放） |
-| 前台随时查询，按同一已提交状态列出可开放线路 | `GET /front-desk/board` 在**单个 `BEGIN` 读事务**（WAL 快照）内一次性算出全部线路与封闭来源，不存在跨请求/跨语句的状态撕裂 |
+| 前台随时查询，按同一已提交状态列出可开放线路 | `GET /front-desk/board` 在**单个 `BEGIN` 读事务**（WAL 快照）内用**固定 4 条 SELECT** 一次性取数并算出全部线路与封闭来源，不存在跨请求/跨语句的状态撕裂 |
+| 看板查询在稀疏共用下可扩展（本次优化） | 旧实现每条线路都与全部在办单两两比对、且按单回查区域（2n+2 条语句、n² 次比对）；新实现 4 条固定语句 + 内存 `zone → 在办单` 倒排索引，读库语句数与线路/在办单规模无关，匹配工作只随区域记录数和实际命中数增长。**响应字段、排序与旧实现完全一致**（160 组随机场景差分一致） |
 | 注明其余线路被哪些在办单封闭 | `blocked_routes[].sealed_by[]` 给出 `order_id / route_id / route_name / overlap_zones`（具体封到该线的哪些区） |
 | Docker Compose 启动 | `Dockerfile`（python:3.12-slim，非 root 用户）+ `docker-compose.yml`（端口 8000、命名卷持久化 `/data/app.db`、healthcheck） |
 | /docs 演示两单共用落地区及旧验收退回 | 启动即种入演示数据；按本文第四节或 `scripts/demo.sh` 走 10 步剧情 |
-| 交付前核对改动并自测 | 13 个 pytest 用例全过 + 本地 uvicorn 端到端实测 + 并发实测，结果见第三节 |
+| 交付前核对改动并自测 | 16 个 pytest 用例全过 + 本地 uvicorn 端到端实测 + 并发实测 + 新旧实现差分，结果见第三节 |
 
 ### 数据模型
 
@@ -145,25 +146,47 @@ python3 -m pytest tests/ -v
 Starlette TestClient + httpx；服务以 `python3 -m uvicorn app.main:app` 实跑在
 `127.0.0.1:8000`，SQLite 文件库（WAL）。
 
-### 1. 自动化测试：13 passed
+### 1. 自动化测试：16 passed
 
-`python3 -m pytest tests/ -v` 全部通过，覆盖：
+`python3 -m pytest tests/ -v` 全部通过（原 13 例 + 本次新增 3 例），新增覆盖：
 
-- 线路登记、重名 409、落地区校验（空 / 0 / 负数 / 含 0 参数化 4 例 → 422）；
-- 未知线路/工单 404；
-- 每条线仅一张在办单（业务检查 + 回显 `open_order_id`）；
-- 改填版号递增、`ever_filled_zones` 累积、封闭集合正确；
-- 版号正确验收通过后线路换区、已验收单不可改/不可重复验收、验收后可开新单；
-- **改单后用旧版号验收被 409 退回**，且退回时线路未换区；按新版号通过；
-- **两单共用落地区**看板完整断言：封闭来源、overlap_zones、工单1 验收后
-  仅自身封闭解除、工单2 仍经共用区 5 封闭 D；工单2 验收后全部开放；
-- 看板响应结构与初始空封闭；`/admin/reset` 恢复种子数据。
+- `test_board_read_statement_count_fixed_when_sparse_sample_doubles[50/100]`：
+  稀疏样本（每条线一张单、私有落地区互不共用）从 50 翻到 100，用 sqlite
+  `set_trace_callback` 实测每次看板的 SELECT 数恒为 **4**，并断言字段/排序/
+  封闭来源与旧语义一致、旁观线路保持可开放；
+- `test_board_is_one_snapshot_while_writes_commit_during_read`：看板事务建立
+  WAL 快照后，由另一条连接并发完成「开工 + 改填 + 验收」整组提交，看板仍只
+  反映快照点的已提交状态；重新查询才看到提交后的新状态。
 
 ```
-.............                                                            [100%]
-13 passed, 1 warning in 0.86s
+................                                                         [100%]
+16 passed, 1 warning in 3.68s
 ```
 （唯一 warning 是 Starlette 提示 TestClient 未来改用 httpx2，与本项目代码无关。）
+
+#### 看板优化实测（稀疏样本翻倍，n = 线路数 = 在办单数）
+
+每条线一个私有落地区、一张在办单（几乎无共用，即题目所述稀疏场景），
+20 次取数计时取均值：
+
+| n | 旧实现 SELECT 数 | 新实现 SELECT 数 | 旧实现 线路×单 比对次数 | 旧耗时 (ms) | 新耗时 (ms) |
+| --- | --- | --- | --- | --- | --- |
+| 50 | 102 | **4** | 2,500 | 0.77 | 0.30 |
+| 100 | 202 | **4** | 10,000 | 1.87 | 1.55 |
+| 200 | 402 | **4** | 40,000 | 6.21 | 1.30 |
+| 400 | 802 | **4** | 160,000 | 21.19 | 2.39 |
+
+- 旧实现语句数 `2n+2`、两两比对 `n²`；新实现语句数恒定 **4**，内存倒排索引的
+  工作量只随区域记录（线路区 + 填区）与实际命中数线性增长。
+- **输出等价性**：160 组随机场景（含共用区、改填历史、部分线路有单）下，
+  新旧实现的 `openable_routes / blocked_routes / sealed_by / overlap_zones`
+  逐字段一致（仅 `generated_at` 时间戳天然不同）。
+- **重启后首次查询**：全新进程打开同一 SQLite 卷，第一次看板即给出正确封闭
+  结果且两次重启可复现——实现无任何进程内缓存，全部状态来自数据库卷。
+- **取数期间并发写**：实跑 uvicorn，4 个看板读线程持续采样（共 721 份看板），
+  同时两个写线程完成 30 轮「开工→改填→验收」，无 5xx、无 `database is locked`，
+  每份看板都通过自洽断言（线路不重复出现在两侧、封闭来源按工单号升序、
+  overlap 升序去重），服务日志无 traceback。
 
 ### 2. 端到端剧情脚本：exit 0，关键实测响应
 
@@ -184,7 +207,7 @@ Starlette TestClient + httpx；服务以 `python3 -m uvicorn app.main:app` 实�
 - 第 10 步工单2 验收后：四条线全部 `openable_routes`，线路B zones 变为 `[5,6]`，
   `blocked_routes: []`。
 
-完整 421 行 transcript 保存在自测机 `/tmp/gym-demo/demo-output.txt`（未入库）。
+完整 transcript 保存在自测机 `/tmp/gymdata/demo-output.txt`（未入库）。
 
 ### 3. 并发兜底实测
 
@@ -224,8 +247,9 @@ FastAPI/Pydantic v2 组合兼容），应用逻辑已在同版本依赖的宿主
 3. **验收流程**：版号乐观锁已满足「所见单据被改即退回」，但尚无验收人签名、
    照片、验收备注、驳回后重做等审批流；`ACCEPTED` 后不可改，如需「验收不通过」
    状态（REJECTED）与重新开工流程，需要再加状态机。
-4. **封闭为实时派生计算**：在办单与线路规模很大时，看板每次全量计算；
-   可加物化封闭表/缓存并在工单事务内维护，或把看板计算下推为单条 SQL。
+4. **封闭为实时派生计算**：看板已优化为固定 4 条 SELECT + 倒排索引（见第三节），
+   读库语句数不随规模增长；若未来线路/在办单达到数万级，仍可考虑物化封闭表并在
+   工单事务内维护，或把看板计算进一步下推为单条 SQL。
 5. **并发写**：已用 `BEGIN IMMEDIATE` + 唯一索引保证正确性；高并发下
    `busy_timeout=5000` 内仍可能抛 `database is locked`（目前未对该错误做
    重试/503 包装），需要时加中间件重试或换 PostgreSQL。
@@ -248,7 +272,7 @@ FastAPI/Pydantic v2 组合兼容），应用逻辑已在同版本依赖的宿主
 │   ├── service.py     # 全部业务规则：登记/开工/改填/验收/看板/种子/重置
 │   └── main.py        # FastAPI 路由、lifespan、依赖注入
 ├── tests/
-│   └── test_api.py    # 13 个规则自测（TestClient + 临时 SQLite）
+│   └── test_api.py    # 16 个规则自测（TestClient + 临时 SQLite，含看板优化专项）
 ├── scripts/
 │   └── demo.sh        # 10 步端到端剧情演示（curl + jq/python）
 ├── conftest.py        # 保证 pytest 可 import app

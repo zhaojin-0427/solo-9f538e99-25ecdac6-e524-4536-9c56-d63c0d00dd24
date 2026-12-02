@@ -200,40 +200,75 @@ def accept_work_order(conn: sqlite3.Connection, order_id: int, version: int) -> 
 # ---------------------------------------------------------------- 前台开闭查询
 
 def front_desk_board(conn: sqlite3.Connection) -> dict:
-    """按同一已提交状态（单个读事务快照）列出可开放线路，并注明封闭来源。"""
+    """按同一已提交状态（单个读事务快照）列出可开放线路，并注明封闭来源。
+
+    读库语句数固定为 4 条，与线路数、在办单数无关（稀疏共用场景下尤其重要，
+    旧实现每条线路都要与全部在办单两两比对，且按单回查区域）：
+      1. 全部线路；2. 全部线路当前落地区；
+      3. 全部在办单（OPEN，每条线至多一张）；4. 在办单填过的全部区域。
+    内存里构建 zone -> 在办单 的倒排索引，匹配时只遍历本线落地区与实际封到
+    这些区的单据，工作量只随区域记录数和实际命中数增长。
+    """
     with db.transaction(conn, immediate=False):
+        # 语句 1：全部线路（看板按线路 id 排序）
         routes = conn.execute("SELECT * FROM routes ORDER BY id").fetchall()
-        route_zones = {r["id"]: _route_zones(conn, r["id"]) for r in routes}
+        # 语句 2：全部线路当前落地区（一次取回，内存按线路分组）
+        route_zone_rows = conn.execute(
+            "SELECT route_id, zone FROM route_zones ORDER BY route_id, zone"
+        ).fetchall()
+        # 语句 3：全部在办单（部分唯一索引保证每条线至多一张 OPEN）
         orders = conn.execute(
-            "SELECT wo.*, r.name AS route_name FROM work_orders wo "
+            "SELECT wo.id AS id, wo.route_id AS route_id, r.name AS route_name "
+            "FROM work_orders wo "
             "JOIN routes r ON r.id = wo.route_id "
             "WHERE wo.status = 'OPEN' ORDER BY wo.id"
         ).fetchall()
+        # 语句 4：在办单“填过的全部区域”（改填历史只增不丢；只取 OPEN 单）
+        ever_rows = conn.execute(
+            "SELECT oz.order_id AS order_id, oz.zone AS zone "
+            "FROM order_zones oz "
+            "JOIN work_orders wo ON wo.id = oz.order_id "
+            "WHERE wo.status = 'OPEN'"
+        ).fetchall()
 
-        # 每张在办单封闭的区域 = 本线路当前落地区 ∪ 本单填过的全部区域
-        sealed_by_order: dict[int, set[int]] = {}
+        route_zone_map: dict[int, list[int]] = {r["id"]: [] for r in routes}
+        for row in route_zone_rows:
+            route_zone_map[row["route_id"]].append(row["zone"])
+
+        order_info: dict[int, sqlite3.Row] = {o["id"]: o for o in orders}
+
+        # 一张在办单封闭的区域 = 本线路当前落地区 ∪ 本单填过的全部区域。
+        # 倒排索引 zone -> 封到该区域的在办单 id 集合：每张单只登记它实际封闭
+        # 的区域，看板按线路落地区查索引即可命中封单，不再做 线路×在办单 比对。
+        zone_to_orders: dict[int, set[int]] = {}
         for o in orders:
-            ever = {r["zone"] for r in conn.execute(
-                "SELECT zone FROM order_zones WHERE order_id = ?", (o["id"],))}
-            sealed_by_order[o["id"]] = set(route_zones[o["route_id"]]) | ever
+            for zone in route_zone_map.get(o["route_id"], ()):  # 旧线落地区
+                zone_to_orders.setdefault(zone, set()).add(o["id"])
+        for row in ever_rows:                                          # 填过的全部区域
+            zone_to_orders.setdefault(row["zone"], set()).add(row["order_id"])
 
         openable: list[dict] = []
         blocked: list[dict] = []
         for r in routes:
-            zones = set(route_zones[r["id"]])
-            sealers = []
-            for o in orders:
-                overlap = sorted(zones & sealed_by_order[o["id"]])
-                if overlap:
-                    sealers.append({
-                        "order_id": o["id"],
-                        "route_id": o["route_id"],
-                        "route_name": o["route_name"],
-                        "overlap_zones": overlap,
-                    })
+            zones = route_zone_map.get(r["id"], [])
+            # 命中工作只遍历本线落地区，以及实际封到这些区的在办单。
+            hits: dict[int, list[int]] = {}
+            for zone in zones:
+                for oid in zone_to_orders.get(zone, ()):
+                    hits.setdefault(oid, []).append(zone)
             item = {"route_id": r["id"], "name": r["name"], "zones": sorted(zones)}
-            if sealers:
-                blocked.append({**item, "sealed_by": sealers})
+            if hits:
+                # 沿用原排序：封闭来源按工单号升序，重叠区域升序。
+                item["sealed_by"] = [
+                    {
+                        "order_id": oid,
+                        "route_id": order_info[oid]["route_id"],
+                        "route_name": order_info[oid]["route_name"],
+                        "overlap_zones": sorted(hits[oid]),
+                    }
+                    for oid in sorted(hits)
+                ]
+                blocked.append(item)
             else:
                 openable.append(item)
         return {

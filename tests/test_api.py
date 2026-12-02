@@ -1,6 +1,8 @@
 """业务规则自测：每条线一张在办单、版号乐观验收、封闭与解除范围、前台看板。"""
 from __future__ import annotations
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -194,3 +196,135 @@ def test_demo_reset_endpoint(client):
     routes = client.get("/routes").json()
     assert [x["name"] for x in routes] == ["线路A", "线路B", "线路C", "线路D"]
     assert client.get("/work-orders").json() == []
+
+
+# ------------------------------------------------------------ 看板查询优化专项
+
+def _board_select_statements(client: TestClient) -> tuple[int, dict]:
+    """跑一次看板并返回该次请求实际下发的 SELECT 语句数与响应体。"""
+    from app import db
+    from app.main import app, get_conn
+
+    conn = db.connect()
+    select_count = 0
+
+    def _tracer(_query: str) -> None:
+        nonlocal select_count
+        # 只读事务里只有 SELECT；显式过滤，避免把 BEGIN/COMMIT 等计入
+        if _query.lstrip().upper().startswith("SELECT"):
+            select_count += 1
+
+    app.dependency_overrides[get_conn] = lambda: conn
+    conn.set_trace_callback(_tracer)
+    try:
+        r = client.get("/front-desk/board")
+        assert r.status_code == 200, r.text
+        return select_count, r.json()
+    finally:
+        conn.set_trace_callback(None)
+        app.dependency_overrides.clear()
+        conn.close()
+
+
+@pytest.mark.parametrize("n", [50, 100])
+def test_board_read_statement_count_fixed_when_sparse_sample_doubles(
+    client: TestClient, n: int
+):
+    """稀疏样本翻倍：线路与在办单翻倍、每条线至多一张单，读库 SELECT 数保持固定。
+
+    构造：n 条线路各带一个互不重叠的私有落地区（每张单只封自己那条线，
+    即“很少有线路共用落地区”的稀疏场景）；另留一条无任何封闭的旁观线路。
+    """
+    # 线路 i（i=1..n）：当前落地区 [1000+i]，开工改填到 [2000+i]，互不共用
+    for i in range(1, n + 1):
+        rid = create_route(client, f"线路{i}", [1000 + i])["id"]
+        open_order(client, rid, [2000 + i])
+    # 旁观线路：落地区 999，不与任何单的封闭区相交
+    create_route(client, "旁观线路", [999])
+
+    count, bd = _board_select_statements(client)
+    assert count == 4, "看板读库语句数应固定为 4，与线路/在办单规模无关"
+
+    # 字段、排序与业务结果仍与原实现一致
+    assert set(bd.keys()) == {"generated_at", "openable_routes", "blocked_routes"}
+    assert [r["route_id"] for r in bd["blocked_routes"]] == list(range(1, n + 1))
+    # 每张单只封本线路（旧区），稀疏场景下无跨线封单
+    for i, item in enumerate(bd["blocked_routes"], start=1):
+        assert item["route_id"] == i
+        assert len(item["sealed_by"]) == 1
+        assert item["sealed_by"][0]["order_id"] == i
+        assert item["sealed_by"][0]["overlap_zones"] == [1000 + i]
+    assert bd["openable_routes"] == [
+        {"route_id": n + 1, "name": "旁观线路", "zones": [999]}
+    ]
+
+
+def test_board_is_one_snapshot_while_writes_commit_during_read(
+    client: TestClient,
+):
+    """看板取数期间开工/改填/验收仍可入账，且一份看板只反映同一已提交状态。
+
+    用 sqlite trace 回调在看板事务内（首个 SELECT 已建立 WAL 快照后）拦截一个
+    同步点，由另一个连接完成“开工 + 改填 + 验收”整组提交，再放回看板继续取数：
+    看板只能看到快照点之前的状态；重新查询才看到提交后的新状态。
+    """
+    from app import db, service
+
+    # 初始只有线路A{1}，无在办单（先走正常依赖完成准备）
+    create_route(client, "线路A", [1])
+
+    # 看板连接与写入连接相互独立（与应用每请求一条连接一致）
+    reader = db.connect()
+    writer = db.connect()
+    snapshot_opened = threading.Event()
+    writer_done = threading.Event()
+    select_starts = 0
+
+    def _tracer(query: str) -> None:
+        # trace 回调在语句【执行前】触发：首条 SELECT 此刻尚未跑、快照还没建立；
+        # 等首条 SELECT 跑完（进入第二条 SELECT 的回调时）快照才确定，再放写入。
+        nonlocal select_starts
+        if query.lstrip().upper().startswith("SELECT"):
+            select_starts += 1
+            if select_starts == 2 and not snapshot_opened.is_set():
+                snapshot_opened.set()
+                writer_done.wait(timeout=10)  # 写入线程整组提交后再继续后续取数
+
+    def _writer() -> None:
+        snapshot_opened.wait(timeout=10)
+        # 快照建立后，开工、改填、验收三类写操作照常入账（另一条连接）
+        new_route = service.create_route(writer, "新开线路", [3001])
+        order = service.open_work_order(writer, new_route["id"], [3002])
+        service.update_work_order_zones(writer, order["id"], [3003, 3004])
+        service.accept_work_order(writer, order["id"], 2)
+        writer_done.set()
+
+    thread = threading.Thread(target=_writer)
+
+    from app.main import app, get_conn
+
+    app.dependency_overrides[get_conn] = lambda: reader
+    reader.set_trace_callback(_tracer)
+    thread.start()
+    try:
+        r = client.get("/front-desk/board")
+        assert r.status_code == 200, r.text
+        snapshot = r.json()
+    finally:
+        reader.set_trace_callback(None)
+        app.dependency_overrides.clear()
+        reader.close()
+
+    thread.join(timeout=10)
+    assert writer_done.is_set()
+    writer.close()
+
+    # 一份看板只反映同一已提交状态：快照在写入前建立，看不到新开线路/工单
+    assert [x["name"] for x in snapshot["openable_routes"]] == ["线路A"]
+    assert snapshot["blocked_routes"] == []
+
+    # 新连接重新查询：写入已提交可见，新开线路验收后换用 {3003,3004} 且无封闭
+    after = board(client)
+    names = {x["name"]: x["zones"] for x in after["openable_routes"]}
+    assert names == {"线路A": [1], "新开线路": [3003, 3004]}
+    assert after["blocked_routes"] == []
